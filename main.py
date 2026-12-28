@@ -20,7 +20,7 @@ MAX_WEIGHT = 0.20          # just under the 25% per-symbol cap
 BASE_EXPOSURE = 0.75
 REBALANCE_EVERY = 5        # bars between scheduled rebalances
 MIN_TRADE = 25 * USDC
-HYSTERESIS = 0.05          # ignore target changes under 3% of equity
+HYSTERESIS = 0.05          # ignore target changes under 5% of equity
 STOP_LOSS = -0.045         # vs average cost
 TRAIL = -0.04              # vs peak value since entry
 MAX_IMPACT_BPS = 35        # skip buys whose pool impact exceeds this
@@ -49,7 +49,9 @@ def ema(values, span):
 def log_ret(values, back):
     if len(values) <= back or values[-1 - back] <= 0 or values[-1] <= 0:
         return None
-    return math.log(values[-1] / values[-1 - back])
+    # Difference of logs, not log of ratio: an extreme print cannot
+    # overflow float division before the logarithm tames it.
+    return math.log(values[-1]) - math.log(values[-1 - back])
 
 
 def volatility(values):
@@ -91,12 +93,24 @@ def on_batch(state, batch):
     global peak_equity, trades_sent, bars_traded
     orders = []
     try:
+        if not isinstance(batch, dict):
+            return []
         for bar in batch.get("bars") or []:
             try:
-                sym, close = bar["symbol"], int(bar["c"])
+                sym, raw_close = bar["symbol"], bar["c"]
+                # Reject malformed prints instead of poisoning history:
+                # symbol must be a non-empty string, close a real number
+                # (bool is an int subclass, so exclude it explicitly),
+                # and magnitude sane for quote-unit prices so later
+                # float EMA/volatility math cannot overflow.
+                if not isinstance(sym, str) or not sym:
+                    continue
+                if isinstance(raw_close, bool):
+                    continue
+                close = int(raw_close)
             except Exception:
                 continue
-            if close > 0:
+            if 0 < close <= 10 ** 24:
                 hist = history.setdefault(sym, [])
                 hist.append(close)
                 del hist[:-120]
@@ -210,7 +224,13 @@ def on_batch(state, batch):
                            "max_slippage_bps": slip})
             budget -= want
 
-        cap = int(state.hello.get("caps", {}).get("max_orders_per_bar", 16))
+        # A malformed caps payload must not throw away the order cap:
+        # fall back to the documented default instead of uncapped.
+        try:
+            cap = int((state.hello or {}).get("caps", {})
+                      .get("max_orders_per_bar", 16))
+        except (TypeError, ValueError, AttributeError):
+            cap = 16
         orders = orders[:max(1, cap)]
     except Exception:
         # Never crash the run: a silent bar beats a dead bot. Orders
